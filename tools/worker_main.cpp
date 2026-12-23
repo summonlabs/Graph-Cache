@@ -9,6 +9,7 @@
 #include "graphcache/serialization.hpp"
 #include "graphcache/topology.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -115,6 +116,25 @@ gc::Result<std::pair<std::string, std::vector<float>>> decode_replay_instruct(co
   return gc::Result<std::pair<std::string, std::vector<float>>>::success(std::make_pair(artifact_hex, std::move(out)));
 }
 
+// The coordinator addresses a graph by this id alone, so it has to tell two
+// workloads with the same graph apart. The id in the request is the client's choice.
+gc::GraphArtifactId derive_artifact_id(const gc::GraphDescriptor& desc, const gc::WorkloadIdentity& wl) {
+  gc::CanonicalWriter w;
+  w.put_bytes(1, desc.semantic_canonical);
+  w.put_str(2, wl.logical_name);
+  w.put_u32(3, wl.logical_version);
+  w.put_str(4, wl.namespace_name);
+  w.put_str(5, wl.model_operator_revision);
+  const auto bytes = w.take();
+  const auto d = gc::Sha256::compute(bytes.data(), bytes.size());
+  std::uint64_t hi = 0, lo = 0;
+  for (std::size_t i = 0; i < 8; ++i) {
+    hi = (hi << 8) | d[i];
+    lo = (lo << 8) | d[i + 8];
+  }
+  return gc::GraphArtifactId(hi, lo);
+}
+
 std::string artifact_id_hex_lookup(const gc::GraphArtifactId& id) {
   return id.to_string();
 }
@@ -129,7 +149,9 @@ int main(int argc, char** argv) {
   std::uint16_t port = static_cast<std::uint16_t>(std::atoi(argv[1]));
   WorkerState st;
   st.worker_id = static_cast<std::uint64_t>(std::atoi(argv[2]));
-  st.boot_id = (static_cast<std::uint64_t>(::_getpid()) << 1) ^ 0x9E3779B97F4A7C15ULL;
+  // Windows gives out process ids again: the start time makes the boot id unique.
+  st.boot_id = (static_cast<std::uint64_t>(::_getpid()) << 1) ^ 0x9E3779B97F4A7C15ULL ^
+               static_cast<std::uint64_t>(std::chrono::system_clock::now().time_since_epoch().count());
   st.backend = gc::create_backend(gc::BackendKind::Cpu);
   if (!st.backend) { std::fprintf(stderr, "worker: backend unavailable\n"); return 2; }
 
@@ -175,6 +197,7 @@ int main(int argc, char** argv) {
       if (!dc.ok()) { resp.status = gc::ProtocolStatus::CaptureFailed; send_quiet(s, resp); continue; }
       auto desc = dc->descriptor;
       if (!desc.finalize().ok()) { resp.status = gc::ProtocolStatus::CaptureFailed; send_quiet(s, resp); continue; }
+      desc.artifact_id = derive_artifact_id(desc, dc->workload);
       auto cap = st.backend->capture(desc, gc::CaptureAttemptId(m.capture_attempt.value));
       if (!cap.ok()) { resp.status = gc::ProtocolStatus::CaptureFailed; send_quiet(s, resp); continue; }
       if (!st.backend->validate(desc, cap.value()).ok()) { resp.status = gc::ProtocolStatus::CaptureFailed; send_quiet(s, resp); continue; }

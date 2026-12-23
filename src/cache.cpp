@@ -9,6 +9,7 @@
 #include <mutex>
 #include <sstream>
 #include <shared_mutex>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -43,6 +44,8 @@ struct CacheEntry {
   // Strong invalidation revokes leases already granted (replay is refused).
   std::atomic<bool> revoked{false};
   std::atomic<bool> persisted_flag{false};
+  std::atomic<std::uint64_t> live_bytes{0};   // size of exec; 0 without one
+  bool admitted{false};     // exec was counted against the residency limits; guarded by entry_mutex
   std::mutex entry_mutex;   // guards exec handle + residency transitions + lease creation
 };
 
@@ -63,6 +66,23 @@ struct GraphLease::Entry {
 namespace gc {
 
 namespace {
+// The artifact is this graph for this compatibility key. The key names the
+// workload and the namespace: without it two workloads with one graph would
+// share an artifact, and each capture would take the other out of the cache.
+GraphArtifactId derive_artifact_id(const GraphDescriptor& desc, const GraphCompatibilityKey& key) {
+  Sha256 h;
+  h.update(Sha256::hex(desc.semantic_digest));
+  h.update("|");
+  h.update(key.digest_hex());
+  const auto d = h.final();
+  std::uint64_t hi = 0, lo = 0;
+  for (std::size_t i = 0; i < 8; ++i) {
+    hi = (hi << 8) | d[i];
+    lo = (lo << 8) | d[i + 8];
+  }
+  return GraphArtifactId(hi, lo);
+}
+
 GraphId derive_graph_id(const GraphDescriptor& desc, const WorkloadIdentity& wl,
                         const GraphCompatibilityKey& key) {
   Sha256 h;
@@ -80,37 +100,6 @@ GraphId derive_graph_id(const GraphDescriptor& desc, const WorkloadIdentity& wl,
                  (static_cast<std::uint64_t>(d[10]) << 40) | (static_cast<std::uint64_t>(d[11]) << 32) |
                  (static_cast<std::uint64_t>(d[12]) << 24) | (static_cast<std::uint64_t>(d[13]) << 16) |
                  (static_cast<std::uint64_t>(d[14]) << 8) | static_cast<std::uint64_t>(d[15]));
-}
-
-CompatibilityFacts make_facts(const GraphLookupRequest& req) {
-  CompatibilityFacts f;
-  f.workload = req.workload;
-  f.backend = req.backend;
-  f.runtime = req.runtime;
-  f.device = req.device;
-  f.capture_mode = req.descriptor.sync.capture_mode;
-  f.stream_semantics = req.descriptor.sync.stream_semantics;
-  f.topology_canonical = canonical_topology(req.descriptor.nodes, req.descriptor.edges);
-  std::uint64_t align = 128;
-  bool have_align = false;
-  for (const auto& n : req.descriptor.nodes) {
-    if (n.datatype != Datatype::None) {
-      f.datatypes.push_back(n.datatype);
-      f.layouts.push_back(n.layout);
-      f.input_shapes.push_back(n.shape);
-      if (n.scalar.specialized) f.scalar = n.scalar;
-      if (!have_align || n.required_alignment > align) align = n.required_alignment;
-      have_align = true;
-      f.memory_binding_schema = n.binding.memory_binding_schema;
-      f.binding = n.binding;
-    }
-    if (n.quantization.mode != QuantizationConfig::Mode::None) f.quantization = n.quantization;
-  }
-  f.required_alignment = align;
-  f.dependencies = req.descriptor.dependencies;
-  f.model_operator_revision = req.workload.model_operator_revision;
-  f.policy_generation = req.workload.policy_generation;
-  return f;
 }
 
 std::string workload_key(const WorkloadIdentity& wl) {
@@ -149,19 +138,62 @@ CompatibilityFacts facts_from_descriptor_and_workload(const GraphDescriptor& des
   return f;
 }
 
+// The descriptor a request asks for: its graph in canonical order under the
+// requested backend, runtime and device. A stored graph keeps exactly this, so
+// it has the same facts and the same key after a restart.
+GraphDescriptor requested_descriptor(const GraphLookupRequest& req) {
+  GraphDescriptor d = canonicalize_topology(req.descriptor);
+  d.backend = req.backend;
+  d.runtime = req.runtime;
+  d.device = req.device;
+  d.artifact_id = GraphArtifactId{};   // derived, never the caller's choice
+  return d;
+}
+
+CompatibilityFacts make_facts(const GraphLookupRequest& req) {
+  return facts_from_descriptor_and_workload(requested_descriptor(req), req.workload);
+}
+
+// What the cache's own policy forbids, no request can allow. How exact a match
+// has to be stays the choice of the request.
+GraphCompatibilityPolicy limited(const GraphCompatibilityPolicy& cache, GraphCompatibilityPolicy request) {
+  request.allow_rebinding = request.allow_rebinding && cache.allow_rebinding;
+  request.allow_dynamic_shape = request.allow_dynamic_shape && cache.allow_dynamic_shape;
+  request.allow_runtime_validation = request.allow_runtime_validation && cache.allow_runtime_validation;
+  return request;
+}
+
+// Release an entry's executable. The caller holds e.entry_mutex and has
+// checked that no lease holds it.
+void retire_exec(GraphBackend& backend, CacheEntry& e) {
+  if (e.exec) {
+    auto u = backend.unload(e.descriptor, e.exec);
+    (void)u;
+    e.exec.reset();
+  }
+  e.live_bytes = 0;
+  e.admitted = false;
+  e.residency = e.persisted_flag.load() ? ResidencyTier::PersistentStorage : ResidencyTier::MetadataOnly;
+}
+
+void raise_to(std::atomic<std::uint64_t>& counter, std::uint64_t value) {
+  auto cur = counter.load();
+  while (cur < value && !counter.compare_exchange_weak(cur, value)) {
+  }
+}
+
 bool is_dependency_fresh(const CacheEntry& e, const CompatibilityFacts& request) {
   for (const auto& dep : request.dependencies) {
     if (!dep.contributes_to_correctness) continue;
-    // Find the matching captured dependency.
+    // A captured dependency of this name must be the requested one.
+    bool named = false, same = false;
     for (const auto& cd : e.facts.dependencies) {
-      if (cd.name == dep.name && cd.contributes_to_correctness) {
-        if (cd.generation != dep.generation ||
-            cd.content_digest != dep.content_digest ||
-            cd.abi != dep.abi) {
-          return false;
-        }
-      }
+      if (cd.name != dep.name || !cd.contributes_to_correctness) continue;
+      named = true;
+      same = same || (cd.generation == dep.generation && cd.content_digest == dep.content_digest &&
+                      cd.abi == dep.abi && cd.id_hi == dep.id_hi && cd.id_lo == dep.id_lo);
     }
+    if (named && !same) return false;
   }
   return true;
 }
@@ -179,7 +211,7 @@ std::string shape_summary(const GraphCompatibilityDecision& d) {
 
 struct GraphCache::Impl {
   GraphCacheConfig config;
-  std::unique_ptr<GraphBackend> backend;
+  std::shared_ptr<GraphBackend> backend;   // shared with every lease, which may outlive the cache
   std::unique_ptr<PersistenceStore> store;
   Clock* clock_ptr{nullptr};
 
@@ -189,6 +221,9 @@ struct GraphCache::Impl {
   std::unordered_map<std::string, std::vector<std::shared_ptr<CacheEntry>>> by_workload;
   std::unordered_map<std::string, GraphGeneration> key_current_gen;
   std::unordered_set<std::string> invalidated_keys;
+
+  std::mutex persist_mutex;     // one writer of entry files at a time
+  std::mutex residency_mutex;   // one thread at a time makes room for executables
 
   // Single-flight capture.
   std::mutex capture_mutex;
@@ -300,14 +335,59 @@ struct GraphCache::Impl {
   }
   // Release an entry's executable. The caller holds e->entry_mutex and has
   // checked that no lease holds it.
-  void retire_exec_locked(const std::shared_ptr<CacheEntry>& e) {
-    if (e->exec) {
-      auto u = backend->unload(e->descriptor, e->exec);
-      (void)u;
-      e->exec.reset();
-    }
-    e->residency = e->persisted_flag.load() ? ResidencyTier::PersistentStorage : ResidencyTier::MetadataOnly;
+  void retire_exec_locked(const std::shared_ptr<CacheEntry>& e) { retire_exec(*backend, *e); }
+  std::uint64_t live_size(const GraphDescriptor& desc, const std::shared_ptr<void>& exec) const {
+    return std::max<std::uint64_t>(backend->backend_resident_bytes(desc, exec), 1);
   }
+
+  // Take an entry out of every index. The caller holds the registry lock exclusively.
+  void unindex_locked(std::shared_ptr<CacheEntry> e) {
+    auto drop = [&](auto& map, const std::string& k) {
+      auto it = map.find(k);
+      if (it == map.end()) return;
+      std::erase(it->second, e);
+      if (it->second.empty()) map.erase(it);
+    };
+    const std::string keyhex = e->key.digest_hex();
+    drop(by_key, keyhex);
+    drop(by_workload, workload_key(e->workload));
+    if (auto it = key_current_gen.find(keyhex); it != key_current_gen.end() && it->second == e->generation) {
+      key_current_gen.erase(it);
+    }
+    by_artifact.erase(e->artifact_id);
+  }
+
+  // The entry that is worth the least and that nobody pins or leases: first an
+  // invalidated one, then by the eviction policy. The caller holds the registry lock.
+  template <class Eligible>
+  std::shared_ptr<CacheEntry> pick_victim(Eligible eligible) const {
+    const auto now = now_ms();
+    const auto& policy = config.eviction;
+    auto rank = [&](const CacheEntry& e) {
+      double worth = 1.0;
+      if (policy.cost_aware) {
+        worth = static_cast<double>(e.reuse_count.load() + 1) /
+                static_cast<double>(e.live_bytes.load() + e.artifact_size.load() + 1);
+        if (policy.recapture_cost_aware) worth *= static_cast<double>(e.capture_cost_us.load() + 1);
+      }
+      if (policy.lru) worth /= static_cast<double>(std::max<std::int64_t>(now - e.last_access_ms.load(), 0) + 1);
+      return std::tuple<bool, double, std::uint64_t>(!e.invalidated.load(), worth,
+                                                     e.artifact_id.hi ^ e.artifact_id.lo ^ policy.tie_break_seed);
+    };
+    std::shared_ptr<CacheEntry> best;
+    std::tuple<bool, double, std::uint64_t> best_rank;
+    for (const auto& [id, e] : by_artifact) {
+      if (e->pin_count.load() > 0 || e->lease_count.load() > 0 || !eligible(*e)) continue;
+      auto r = rank(*e);
+      if (!best || r < best_rank) {
+        best = e;
+        best_rank = r;
+      }
+    }
+    return best;
+  }
+  bool fit_residency();
+  void forget(const std::shared_ptr<CacheEntry>& e);
   Result<void> persist_entry(const std::shared_ptr<CacheEntry>& e);
   Result<std::shared_ptr<CacheEntry>> load_entry(const GraphArtifactId& id);
 };
@@ -358,9 +438,10 @@ namespace {
 constexpr std::uint16_t P_DESC = 1;
 constexpr std::uint16_t P_MD = 2;
 
-void encode_entry_payload(const detail::CacheEntry& e, std::vector<std::uint8_t>& out) {
+Result<void> encode_entry_payload(const detail::CacheEntry& e, bool invalidated, std::vector<std::uint8_t>& out) {
   std::vector<std::uint8_t> desc_bytes;
-  [[maybe_unused]] auto _sd = serialize_descriptor(e.descriptor, desc_bytes);
+  auto sd = serialize_descriptor(e.descriptor, desc_bytes);
+  if (!sd.ok()) return sd;
   std::vector<std::uint8_t> md_bytes;
   PersistedMetadata md;
   md.artifact_id = e.artifact_id;
@@ -371,12 +452,14 @@ void encode_entry_payload(const detail::CacheEntry& e, std::vector<std::uint8_t>
   md.capture_cost_us = e.capture_cost_us.load();
   md.instantiate_cost_us = e.instantiate_cost_us.load();
   md.dependency_generation = e.dependency_generation;
-  md.invalidated = e.invalidated;
-  [[maybe_unused]] auto _sm = serialize_metadata(md, md_bytes);
+  md.invalidated = invalidated;
+  auto sm = serialize_metadata(md, md_bytes);
+  if (!sm.ok()) return sm;
   CanonicalWriter w;
   w.put_bytes(P_DESC, desc_bytes);
   w.put_bytes(P_MD, md_bytes);
   out = w.take();
+  return Result<void>::success();
 }
 } // namespace
 
@@ -389,6 +472,11 @@ std::size_t GraphCache::graph_count() const {
 }
 
 GraphLookupResult GraphCache::lookup(const GraphLookupRequest& req) {
+  if (req.workload.namespace_name.empty() && !impl_->config.namespace_name.empty()) {
+    GraphLookupRequest named = req;
+    named.workload.namespace_name = impl_->config.namespace_name;
+    return lookup(named);
+  }
   const auto start = impl_->now_us();
   impl_->touch_metric([&](Metrics& m) { m.lookups++; });
   GraphLookupResult res;
@@ -402,7 +490,16 @@ GraphLookupResult GraphCache::lookup(const GraphLookupRequest& req) {
   const std::string keyhex = keyres.value().digest_hex();
   impl_->bump_scopes(facts, [](auto& m) { m.lookups++; });
 
-  GraphCompatibilityPolicy policy = req.policy;
+  const GraphCompatibilityPolicy* const policies[] = {&impl_->config.compatibility_policy, &req.policy};
+  for (const auto* p : policies) {
+    if (p->namespace_filter.empty() || p->namespace_filter == req.workload.namespace_name) continue;
+    res.outcome = LookupOutcome::MissPolicyRejected;
+    res.decision.klass = GraphCompatibilityClass::PolicyRejected;
+    res.reason_text = "request namespace does not match the policy filter";
+    impl_->bump_scopes(facts, [](auto& m) { m.misses++; });
+    return res;
+  }
+  const GraphCompatibilityPolicy policy = limited(impl_->config.compatibility_policy, req.policy);
 
   auto cand = impl_->search_candidates(facts, policy, keyhex);
   if (cand.hit()) {
@@ -413,8 +510,14 @@ GraphLookupResult GraphCache::lookup(const GraphLookupRequest& req) {
   impl_->bump_scopes(facts, [](auto& m) { m.misses++; });
   res.reason_text = impl_->miss_reason(res, facts, policy, keyhex);
 
-  const bool allowed = req.allow_capture && impl_->config.allow_capture;
-  if (allowed && res.outcome == LookupOutcome::MissCaptureRequired) {
+  // A changed dependency, an incompatible or an invalidated candidate needs a
+  // new capture just as a workload that was never seen.
+  const bool allowed = req.allow_capture && impl_->config.allow_capture &&
+                       (res.outcome == LookupOutcome::MissCaptureRequired ||
+                        res.outcome == LookupOutcome::MissStaleDependency ||
+                        res.outcome == LookupOutcome::MissIncompatible ||
+                        res.outcome == LookupOutcome::MissInvalidated);
+  if (allowed) {
     auto attempt = CaptureAttemptId(impl_->capture_counter.fetch_add(1) + 1);
     auto spawned = impl_->run_single_flight(keyhex, [&] { return impl_->capture_graph(req, attempt); });
     res.capture_started = true;
@@ -428,8 +531,13 @@ GraphLookupResult GraphCache::lookup(const GraphLookupRequest& req) {
         again.reason_text = "captured and replayed-compatible; hit";
         return again;
       }
-      res.outcome = LookupOutcome::MissIncompatible;
-      res.reason_text = "capture completed but no compatible candidate is replay-eligible";
+      if (again.outcome == LookupOutcome::MissResidencyPressure) {
+        res.outcome = again.outcome;
+        res.reason_text = impl_->miss_reason(again, facts, policy, keyhex);
+      } else {
+        res.outcome = LookupOutcome::MissIncompatible;
+        res.reason_text = "capture completed but no compatible candidate is replay-eligible";
+      }
     } else {
       res.outcome = LookupOutcome::MissCaptureRequired;
       res.reason_text = "capture failed: " + spawned.res.error().message;
@@ -498,7 +606,14 @@ GraphCache::Impl::SpawnResult GraphCache::Impl::run_single_flight(
   }
   if (owned) {
     active_captures.fetch_add(1);
-    auto res = fn();
+    // The waiters sleep until the attempt is done: an exception has to end it too.
+    auto res = [&]() -> Result<GraphArtifactId> {
+      try {
+        return fn();
+      } catch (const std::exception& e) {
+        return Result<GraphArtifactId>::failure(Error(ErrorCode::CaptureFailed, e.what()));
+      }
+    }();
     {
       std::unique_lock<std::mutex> lock(attempt->m);
       attempt->res = res;
@@ -523,7 +638,10 @@ Result<GraphArtifactId> GraphCache::Impl::capture_graph(const GraphLookupRequest
                                                         CaptureAttemptId attempt) {
   const auto start = now_us();
   const std::uint64_t gen_at_start = cache_generation.load();
-  GraphDescriptor desc = req.descriptor;
+  if (req.backend.kind != backend->identity().kind) {
+    return Result<GraphArtifactId>::failure(Error(ErrorCode::BackendUnavailable, "the request is for another backend"));
+  }
+  GraphDescriptor desc = requested_descriptor(req);
   auto fin = desc.finalize();
   if (!fin.ok()) {
     return Result<GraphArtifactId>::failure(Error(ErrorCode::InvalidArgument, "descriptor finalize failed"));
@@ -532,6 +650,10 @@ Result<GraphArtifactId> GraphCache::Impl::capture_graph(const GraphLookupRequest
   if (!topologycheck.ok()) {
     return Result<GraphArtifactId>::failure(topologycheck.error());
   }
+  CompatibilityFacts facts = facts_from_descriptor_and_workload(desc, req.workload);
+  auto kb = GraphCompatibilityKey::build(facts);
+  if (!kb.ok()) return Result<GraphArtifactId>::failure(kb.error());
+  desc.artifact_id = derive_artifact_id(desc, kb.value());
   auto execres = backend->capture(desc, attempt);
   if (!execres.ok()) {
     touch_metric([](Metrics& m) { m.capture_failures++; });
@@ -547,16 +669,16 @@ Result<GraphArtifactId> GraphCache::Impl::capture_graph(const GraphLookupRequest
   entry->artifact_id = desc.artifact_id;
   entry->descriptor = std::move(desc);
   entry->desc_view = std::make_shared<const GraphDescriptor>(entry->descriptor);
-  entry->facts = make_facts(req);
+  entry->facts = std::move(facts);
   entry->workload = req.workload;
-  auto kb = GraphCompatibilityKey::build(entry->facts);
-  entry->key = kb.ok() ? kb.value() : GraphCompatibilityKey{};
+  entry->key = kb.value();
   entry->graph_id = derive_graph_id(entry->descriptor, req.workload, entry->key);
   entry->generation = GraphGeneration(graph_generation_counter.fetch_add(1));
   entry->cache_generation = CacheGeneration(cache_generation.load());
   entry->lifecycle = GraphLifecycle::Valid;
   entry->residency = live_tier();
   entry->exec = exec;
+  entry->live_bytes = live_size(entry->descriptor, exec);
   entry->capture_cost_us = now_us() - start;
   entry->artifact_size = entry->descriptor.semantic_canonical.size() + 256;
   std::uint64_t dg = 0;
@@ -567,6 +689,7 @@ Result<GraphArtifactId> GraphCache::Impl::capture_graph(const GraphLookupRequest
   entry->last_access_ms = now_ms();
 
   const std::string keyhex = entry->key.digest_hex();
+  std::shared_ptr<CacheEntry> dropped;
   {
     std::unique_lock<std::shared_mutex> lk(registry_mutex);
     // A stale capture must not publish: generation rolled or key invalidated.
@@ -576,15 +699,26 @@ Result<GraphArtifactId> GraphCache::Impl::capture_graph(const GraphLookupRequest
     if (cache_generation.load() != gen_at_start) {
       return Result<GraphArtifactId>::failure(Error(ErrorCode::StaleCompletion, "cache generation rolled during capture"));
     }
+    if (auto old = by_artifact.find(entry->artifact_id); old != by_artifact.end()) {
+      unindex_locked(old->second);
+    } else if (by_artifact.size() >= config.max_metadata_entries) {
+      dropped = pick_victim([](const CacheEntry&) { return true; });
+      if (!dropped) {
+        return Result<GraphArtifactId>::failure(Error(ErrorCode::ResidencyPressure, "every graph is pinned or leased"));
+      }
+      dropped->invalidated = true;   // no new lease on a graph that no invalidation can reach
+      unindex_locked(dropped);
+    }
     by_artifact[entry->artifact_id] = entry;
     by_key[keyhex].push_back(entry);
     by_workload[workload_key(entry->workload)].push_back(entry);
     key_current_gen[keyhex] = entry->generation;
     invalidated_keys.erase(keyhex);
   }
+  if (dropped) forget(dropped);
   if (store) {
     auto p = persist_entry(entry);
-    if (p.ok()) entry->persisted_flag = true;
+    if (!p.ok()) record_event("persist.failed", p.error().message, "\"artifact\":\"" + entry->artifact_id.to_string() + "\"");
   }
   touch_metric([](Metrics& m) { m.captures++; });
   bump_scope_raw(entry->workload.logical_name, entry->descriptor.device.architecture + "@" + std::to_string(entry->descriptor.device.device_index),
@@ -652,6 +786,7 @@ GraphLookupResult GraphCache::Impl::search_candidates(const CompatibilityFacts& 
   // lock, and take the lease under the same per-entry mutex: eviction, unload
   // and invalidation retire executables under it, so a lease is never granted
   // on an executable being retired or after an invalidation retired it.
+  bool admitted = false;
   {
     std::lock_guard<std::mutex> lm(chosen->entry_mutex);
     if (chosen->invalidated || chosen->revoked || !lifecycle_is_replay_eligible(chosen->lifecycle.load())) {
@@ -671,6 +806,21 @@ GraphLookupResult GraphCache::Impl::search_candidates(const CompatibilityFacts& 
     res.artifact_id = chosen->artifact_id;
     res.generation = chosen->generation;
     res.lease = make_lease(chosen, best.needs_rebinding());
+    admitted = chosen->admitted;
+  }
+  if (!admitted) {
+    // A new executable has to fit into the residency limits. Its lease keeps
+    // it from being chosen to make room for itself.
+    const bool fits = fit_residency();
+    if (!fits) res.lease->release();
+    std::lock_guard<std::mutex> lm(chosen->entry_mutex);
+    if (!fits) {
+      if (chosen->lease_count.load() == 0) retire_exec_locked(chosen);
+      res.lease.reset();
+      res.outcome = LookupOutcome::MissResidencyPressure;
+      return res;
+    }
+    chosen->admitted = true;
   }
   switch (best.klass) {
     case GraphCompatibilityClass::ExactCompatible:
@@ -700,9 +850,57 @@ Result<void> GraphCache::Impl::materialize_exec_locked(const std::shared_ptr<Cac
   auto val = backend->validate(e->descriptor, cap.value());
   if (!val.ok()) return Result<void>::failure(Error(ErrorCode::ValidationFailed, val.error().message));
   e->exec = cap.value();
+  e->live_bytes = live_size(e->descriptor, e->exec);
   e->residency = live_tier();
   touch_metric([](Metrics& m) { m.recaptures++; m.instantiations++; });
   return Result<void>::success();
+}
+
+// Keep the live executables inside the residency limits: retire the ones that
+// are worth the least. False when only pinned and leased ones are left.
+bool GraphCache::Impl::fit_residency() {
+  std::lock_guard<std::mutex> one(residency_mutex);
+  const bool host = live_tier() == ResidencyTier::HostResident;
+  const std::uint64_t budget = host ? config.residency.host_budget_bytes : config.residency.backend_budget_bytes;
+  for (;;) {
+    std::shared_ptr<CacheEntry> victim;
+    {
+      std::shared_lock<std::shared_mutex> lk(registry_mutex);
+      std::uint64_t count = 0, bytes = 0;
+      for (const auto& [id, e] : by_artifact) {
+        const std::uint64_t b = e->live_bytes.load();
+        count += b != 0;
+        bytes += b;
+      }
+      if (bytes <= budget && (host || count <= config.residency.max_backend_resident)) return true;
+      victim = pick_victim([](const CacheEntry& e) { return e.live_bytes.load() != 0; });
+    }
+    if (!victim) return false;
+    {
+      std::lock_guard<std::mutex> lm(victim->entry_mutex);
+      if (victim->pin_count.load() > 0 || victim->lease_count.load() > 0 || !victim->exec) continue;
+      retire_exec_locked(victim);
+    }
+    touch_metric([](Metrics& m) { m.evictions++; });
+    record_event("evict", "residency limit", "\"artifact\":\"" + victim->artifact_id.to_string() + "\"");
+  }
+}
+
+// Finish an entry that left the registry to make room for another one. Its file
+// goes too: an invalidation could no longer mark it.
+void GraphCache::Impl::forget(const std::shared_ptr<CacheEntry>& e) {
+  {
+    std::lock_guard<std::mutex> lm(e->entry_mutex);
+    e->revoked = true;
+    if (e->lease_count.load() == 0) retire_exec_locked(e);
+  }
+  if (store) {
+    std::lock_guard<std::mutex> one(persist_mutex);
+    std::shared_lock<std::shared_mutex> lk(registry_mutex);
+    if (!by_artifact.count(e->artifact_id)) (void)store->remove(e->artifact_id);
+  }
+  touch_metric([](Metrics& m) { m.evictions++; });
+  record_event("evict", "metadata limit", "\"artifact\":\"" + e->artifact_id.to_string() + "\"");
 }
 
 std::shared_ptr<GraphLease> GraphCache::Impl::make_lease(const std::shared_ptr<CacheEntry>& e,
@@ -713,11 +911,15 @@ std::shared_ptr<GraphLease> GraphCache::Impl::make_lease(const std::shared_ptr<C
   // The release owns the counter it lowers and holds the entry weakly; it used
   // to capture this, so a lease released after the cache was destroyed wrote
   // into freed memory.
-  entry->release_fn = [leases = active_leases, weak]() {
+  // The last lease of an invalidated graph is the safe point to retire it.
+  entry->release_fn = [leases = active_leases, be = backend, weak]() {
     if (auto sp = weak.lock()) {
-      if (sp->lease_count.load() > 0) sp->lease_count.fetch_sub(1);
+      if (sp->lease_count.fetch_sub(1) == 1 && sp->invalidated) {
+        std::lock_guard<std::mutex> lm(sp->entry_mutex);
+        if (sp->lease_count.load() == 0) retire_exec(*be, *sp);
+      }
     }
-    if (leases->load() > 0) leases->fetch_sub(1);
+    leases->fetch_sub(1);
   };
   e->lease_count.fetch_add(1);
   active_leases->fetch_add(1);
@@ -763,13 +965,30 @@ std::string GraphCache::Impl::miss_reason(const GraphLookupResult& res,
 }
 
 Result<void> GraphCache::Impl::persist_entry(const std::shared_ptr<CacheEntry>& e) {
-  std::vector<std::uint8_t> payload;
-  encode_entry_payload(*e, payload);
-  const auto start = now_us();
-  auto res = store->put(e->artifact_id, payload);
-  const auto elapsed = now_us() - start;
-  touch_metric([&](Metrics& m) { m.persistence_latency_us = elapsed; });
-  return res;
+  std::lock_guard<std::mutex> one(persist_mutex);
+  for (;;) {
+    {
+      // The file of a replaced entry belongs to its successor.
+      std::shared_lock<std::shared_mutex> lk(registry_mutex);
+      auto it = by_artifact.find(e->artifact_id);
+      if (it == by_artifact.end() || it->second != e) return Result<void>::success();
+    }
+    const bool invalidated = e->invalidated.load();
+    std::vector<std::uint8_t> payload;
+    auto res = encode_entry_payload(*e, invalidated, payload);
+    const auto start = now_us();
+    if (res.ok()) res = store->put(e->artifact_id, payload);
+    const auto elapsed = now_us() - start;
+    touch_metric([&](Metrics& m) { m.persistence_latency_us = elapsed; });
+    if (!res.ok()) {
+      // Without the mark on disk a restart would bring an invalidated graph back.
+      if (e->invalidated && store->remove(e->artifact_id).ok()) return Result<void>::success();
+      return res;
+    }
+    e->persisted_flag = true;
+    // An invalidation that came while the file was written saw no file to mark.
+    if (e->invalidated.load() == invalidated) return res;
+  }
 }
 
 } // namespace gc
@@ -827,7 +1046,7 @@ bool decode_entry_payload(std::span<const std::uint8_t> payload,
       return false;
     }
   }
-  if (r.malformed() || !have_desc || !have_md) return false;
+  if (r.malformed() || !have_desc || !have_md || !desc.finalize().ok()) return false;
   e.artifact_id = md.artifact_id;
   e.generation = md.generation;
   e.cache_generation = md.cache_generation;
@@ -836,7 +1055,8 @@ bool decode_entry_payload(std::span<const std::uint8_t> payload,
   e.desc_view = std::make_shared<const GraphDescriptor>(e.descriptor);
   e.facts = facts_from_descriptor_and_workload(e.descriptor, e.workload);
   auto kb = GraphCompatibilityKey::build(e.facts);
-  e.key = kb.ok() ? kb.value() : GraphCompatibilityKey{};
+  if (!kb.ok()) return false;
+  e.key = kb.value();
   e.graph_id = derive_graph_id(e.descriptor, e.workload, e.key);
   e.artifact_size.store(md.artifact_size);
   e.capture_cost_us.store(md.capture_cost_us);
@@ -856,8 +1076,7 @@ Result<std::shared_ptr<detail::CacheEntry>> GraphCache::Impl::load_entry(const G
   auto data = store->get(id);
   if (!data.ok()) return Result<std::shared_ptr<detail::CacheEntry>>::failure(data.error());
   auto e = std::make_shared<CacheEntry>();
-  if (!decode_entry_payload(data.value(), *e, e->key)) {
-    touch_metric([](Metrics& m) { m.corruption_count++; });
+  if (!decode_entry_payload(data.value(), *e, e->key) || e->artifact_id != id) {
     return Result<std::shared_ptr<detail::CacheEntry>>::failure(Error(ErrorCode::PersistenceCorrupt, "decoded entry rejected"));
   }
   return Result<std::shared_ptr<detail::CacheEntry>>::success(std::move(e));
@@ -939,7 +1158,10 @@ InvalidationResult GraphCache::invalidate(const InvalidationRequest& req) {
     // Persist the invalidation so a restart cannot resurrect the graph.
     if (impl_->store && e->persisted_flag.load()) {
       auto p = impl_->persist_entry(e);
-      (void)p;
+      if (!p.ok()) {
+        res.not_persisted++;
+        impl_->record_event("persist.failed", p.error().message, "\"artifact\":\"" + e->artifact_id.to_string() + "\"");
+      }
     }
     res.invalidated++;
     impl_->graph_generation_counter.fetch_add(1);
@@ -1028,7 +1250,6 @@ Result<void> GraphCache::persist_all() {
   for (auto& e : snap) {
     auto r = impl_->persist_entry(e);
     if (!r.ok()) return r;
-    e->persisted_flag = true;
   }
   impl_->record_event("persist_all", std::to_string(snap.size()) + " entries persisted", "");
   return Result<void>::success();
@@ -1040,11 +1261,7 @@ Result<void> GraphCache::recover() {
   std::size_t recovered = 0;
   std::size_t corrupt = 0;
   // Remove orphan temp artifacts before scanning.
-  std::error_code ec;
-  for (const auto& entry : std::filesystem::directory_iterator(impl_->store->directory())) {
-    const std::string name = entry.path().filename().string();
-    if (name.find(".tmp") != std::string::npos) std::filesystem::remove(entry.path(), ec);
-  }
+  impl_->store->remove_orphans();
   for (const auto& id : impl_->store->list()) {
     auto le = impl_->load_entry(id);
     if (!le.ok()) {
@@ -1059,34 +1276,26 @@ Result<void> GraphCache::recover() {
     // CUDA context/stream/graph executable authority).
     e->residency = ResidencyTier::MetadataOnly;
     e->exec = nullptr;
+    // Before the entry is visible: no capture may get a generation at or below it.
+    raise_to(impl_->graph_generation_counter, e->generation.value + 1);
+    raise_to(impl_->cache_generation, e->cache_generation.value + 1);
     std::unique_lock<std::shared_mutex> lk(impl_->registry_mutex);
     // A live entry is authoritative: never replace it (or index a duplicate of
     // it) with its persisted copy.
     if (impl_->by_artifact.count(e->artifact_id)) continue;
+    if (impl_->by_artifact.size() >= impl_->config.max_metadata_entries) break;
     impl_->by_artifact[e->artifact_id] = e;
     impl_->by_key[e->key.digest_hex()].push_back(e);
     impl_->by_workload[workload_key(e->workload)].push_back(e);
     if (e->invalidated) {
       impl_->invalidated_keys.insert(e->key.digest_hex());
     } else {
-      impl_->key_current_gen[e->key.digest_hex()] = e->generation;
+      // The newest generation of a key is the current one, in any file order.
+      auto& current = impl_->key_current_gen[e->key.digest_hex()];
+      if (e->generation > current) current = e->generation;
     }
     ++recovered;
   }
-  // Ensure generation counters are monotonic past recovered authority.
-  std::uint64_t max_graph_gen = 0;
-  std::uint64_t max_cache_gen = 0;
-  {
-    std::shared_lock<std::shared_mutex> lk(impl_->registry_mutex);
-    for (auto& [id, e] : impl_->by_artifact) {
-      if (e->generation.value > max_graph_gen) max_graph_gen = e->generation.value;
-      if (e->cache_generation.value > max_cache_gen) max_cache_gen = e->cache_generation.value;
-    }
-  }
-  std::uint64_t g = impl_->graph_generation_counter.load();
-  if (max_graph_gen + 1 > g) impl_->graph_generation_counter.store(max_graph_gen + 1);
-  std::uint64_t c = impl_->cache_generation.load();
-  if (max_cache_gen + 1 > c) impl_->cache_generation.store(max_cache_gen + 1);
   const auto elapsed = impl_->now_us() - start;
   impl_->touch_metric([&](Metrics& m) { m.recovery_latency_us = elapsed; });
   impl_->record_event("recover.complete",

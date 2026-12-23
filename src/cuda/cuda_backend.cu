@@ -25,7 +25,8 @@ int op_code(const std::string& name) {
   if (name == "linear") return 3;
   if (name == "square") return 4;
   if (name == "relu") return 5;
-  return 0;
+  if (name == "identity") return 0;
+  return -1;
 }
 
 __global__ void gc_generic_kernel(const float* in, float* out, int n, float a, float b, int op) {
@@ -141,7 +142,12 @@ class CudaBackend final : public GraphBackend {
     st->as.reserve(nk);
     st->bs.reserve(nk);
     for (const auto* k : kernels) {
-      st->ops.push_back(op_code(k->kernel.name));
+      const int op = op_code(k->kernel.name);
+      if (op < 0) {
+        return Result<std::shared_ptr<void>>::failure(
+            Error(ErrorCode::InvalidArgument, "the CUDA backend has no kernel '" + k->kernel.name + "'"));
+      }
+      st->ops.push_back(op);
       st->as.push_back(static_cast<float>(k->scalar.float_value));
       st->bs.push_back(static_cast<float>(k->scalar.int_value));
     }
@@ -213,6 +219,7 @@ class CudaBackend final : public GraphBackend {
   Result<void> validate(const GraphDescriptor& desc, const std::shared_ptr<void>& exec) override {
     auto st = std::static_pointer_cast<CudaGraphState>(exec);
     if (!st) return Result<void>::failure(Error(ErrorCode::InvalidArgument, "null cuda graph handle"));
+    std::lock_guard<std::mutex> lock(st->mtx);
     if (cudaGraphLaunch(st->exec, st->stream) != cudaSuccess) {
       return Result<void>::failure(Error(ErrorCode::Internal, "cudaGraphLaunch failed"));
     }
@@ -287,14 +294,17 @@ class CudaBackend final : public GraphBackend {
     std::lock_guard<std::mutex> lock(st->mtx);
     (void)desc;
     for (const auto& u : spec.updates) {
+      if (!u.address) continue;   // keeps the existing binding
+      cudaError_t rc = cudaSuccess;
       if (u.role == RebindRole::InputBuffer) {
-        cudaGraphExecMemcpyNodeSetParams1D(st->exec, st->h2d_node, st->buffers[0], u.address,
-                                           st->bytes, cudaMemcpyHostToDevice);
+        rc = cudaGraphExecMemcpyNodeSetParams1D(st->exec, st->h2d_node, st->buffers[0], u.address,
+                                                st->bytes, cudaMemcpyHostToDevice);
       } else if (u.role == RebindRole::OutputBuffer) {
-        cudaGraphExecMemcpyNodeSetParams1D(st->exec, st->d2h_node, const_cast<void*>(u.address),
-                                           st->buffers[st->kernel_nodes.size()], st->bytes,
-                                           cudaMemcpyDeviceToHost);
+        rc = cudaGraphExecMemcpyNodeSetParams1D(st->exec, st->d2h_node, const_cast<void*>(u.address),
+                                                st->buffers[st->kernel_nodes.size()], st->bytes,
+                                                cudaMemcpyDeviceToHost);
       }
+      if (rc != cudaSuccess) return Result<void>::failure(Error(ErrorCode::Internal, "rebind failed"));
     }
     return Result<void>::success();
   }

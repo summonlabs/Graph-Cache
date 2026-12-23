@@ -20,7 +20,8 @@ atomic lease counter. The audit enforces:
 - Single-flight capture waits on a dedicated condition_variable guarded by its
   own mutex, never while holding the registry or a per-entry mutex.
 - Lease release decrements atomically and invokes no writer callbacks while a
-  lock is held (it runs a captured std::function that only updates counters).
+  lock is held (it runs a captured std::function that updates counters and, for the last
+  lease of an invalidated graph, retires its executable under the entry mutex).
 - Metrics / events use dedicated mutexes and are never acquired while a registry
   lock is held.
 - No worker thread is joined while holding state it needs to exit.

@@ -7,6 +7,10 @@
 #include <string>
 #include <vector>
 
+#define NOMINMAX
+#include <windows.h>
+#include <io.h>
+
 namespace gc {
 
 namespace fs = std::filesystem;
@@ -47,6 +51,34 @@ bool hex_to_id(const std::string& s, GraphArtifactId& id) {
   // verify no invalid char anywhere
   for (char c : s) if (val(c) > 15) return false;
   return true;
+}
+
+// Write a whole file and return only when it is on the disk.
+bool write_through(const fs::path& path, const std::vector<std::uint8_t>& data) {
+  std::FILE* f = nullptr;
+  if (_wfopen_s(&f, path.c_str(), L"wb") != 0 || !f) return false;
+  bool ok = std::fwrite(data.data(), 1, data.size(), f) == data.size();
+  ok = std::fflush(f) == 0 && ok;
+  ok = _commit(_fileno(f)) == 0 && ok;
+  return std::fclose(f) == 0 && ok;
+}
+
+// Repeat a file operation while another program, such as a virus scanner,
+// holds the file open for a moment.
+template <class Op>
+DWORD while_shared(Op op) {
+  for (int attempt = 0;; ++attempt) {
+    if (op()) return ERROR_SUCCESS;
+    const DWORD err = GetLastError();
+    const bool busy = err == ERROR_ACCESS_DENIED || err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION;
+    if (!busy || attempt == 99) return err;
+    Sleep(20);
+  }
+}
+
+DWORD remove_file(const fs::path& path) {
+  const DWORD err = while_shared([&] { return DeleteFileW(path.c_str()) != 0; });
+  return err == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : err;
 }
 
 } // namespace
@@ -98,16 +130,17 @@ struct PersistenceStore::Impl {
     if (!rd_u32(4, ver)) { err = ErrorCode::PersistenceTruncated; return false; }
     if (ver != version) { err = ErrorCode::PersistenceUnknownVersion; return false; }
     if (!rd_u32(8, plen)) { err = ErrorCode::PersistenceTruncated; return false; }
-    if (12u + plen + 4u + kChecksumLen != data.size()) {
-      if (12u + plen + 4u + kChecksumLen > data.size()) { err = ErrorCode::PersistenceTruncated; return false; }
+    const std::uint64_t whole = 12ull + plen + 4ull + kChecksumLen;
+    if (whole != data.size()) {
+      if (whole > data.size()) { err = ErrorCode::PersistenceTruncated; return false; }
       err = ErrorCode::PersistenceTrailingGarbage;
       return false;
     }
-    if (!rd_u32(12u + plen, clen)) { err = ErrorCode::PersistenceTruncated; return false; }
+    if (!rd_u32(std::size_t{12} + plen, clen)) { err = ErrorCode::PersistenceTruncated; return false; }
     if (clen != kChecksumLen) { err = ErrorCode::PersistenceCorrupt; return false; }
     payload.assign(data.begin() + 12, data.begin() + 12 + plen);
     auto digest = Sha256::compute(payload.data(), payload.size());
-    std::size_t csum_off = 16u + plen;
+    std::size_t csum_off = std::size_t{16} + plen;
     for (std::size_t i = 0; i < kChecksumLen; ++i) {
       if (data[csum_off + i] != digest[i]) { err = ErrorCode::PersistenceChecksumMismatch; return false; }
     }
@@ -139,18 +172,16 @@ Result<void> PersistenceStore::put(const GraphArtifactId& id,
   auto env = impl_->build_envelope(payload);
   fs::path tmp = impl_->temp_for(id);
   fs::path fin = impl_->file_for(id);
-  {
-    std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-    if (!ofs) return Result<void>::failure(Error(ErrorCode::PersistenceIoError, "cannot open temp:" + tmp.string()));
-    ofs.write(reinterpret_cast<const char*>(env.data()), static_cast<std::streamsize>(env.size()));
-    ofs.flush();
-    if (!ofs) return Result<void>::failure(Error(ErrorCode::PersistenceIoError, "cannot write temp:" + tmp.string()));
+  if (!write_through(tmp, env)) {
+    (void)remove_file(tmp);
+    return Result<void>::failure(Error(ErrorCode::PersistenceIoError, "cannot write temp file"));
   }
-  std::error_code ec;
-  fs::rename(tmp, fin, ec);
-  if (ec) {
-    fs::remove(tmp);
-    return Result<void>::failure(Error(ErrorCode::PersistenceIoError, "rename failed: " + ec.message()));
+  const DWORD err = while_shared([&] {
+    return MoveFileExW(tmp.c_str(), fin.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+  });
+  if (err != ERROR_SUCCESS) {
+    (void)remove_file(tmp);
+    return Result<void>::failure(Error(ErrorCode::PersistenceIoError, "rename failed: " + std::to_string(err)));
   }
   return Result<void>::success();
 }
@@ -158,7 +189,8 @@ Result<void> PersistenceStore::put(const GraphArtifactId& id,
 Result<std::vector<std::uint8_t>> PersistenceStore::get(const GraphArtifactId& id) {
   std::lock_guard<std::mutex> lock(impl_->mutex);
   fs::path fin = impl_->file_for(id);
-  if (!fs::exists(fin)) return Result<std::vector<std::uint8_t>>::failure(Error(ErrorCode::PersistenceNotFound, "no file"));
+  std::error_code ec;
+  if (!fs::exists(fin, ec)) return Result<std::vector<std::uint8_t>>::failure(Error(ErrorCode::PersistenceNotFound, "no file"));
   std::ifstream ifs(fin, std::ios::binary);
   if (!ifs) return Result<std::vector<std::uint8_t>>::failure(Error(ErrorCode::PersistenceIoError, "cannot open"));
   std::vector<std::uint8_t> data((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
@@ -172,18 +204,31 @@ Result<std::vector<std::uint8_t>> PersistenceStore::get(const GraphArtifactId& i
 
 Result<void> PersistenceStore::remove(const GraphArtifactId& id) {
   std::lock_guard<std::mutex> lock(impl_->mutex);
-  std::error_code ec;
-  fs::remove(impl_->file_for(id), ec);
-  fs::remove(impl_->temp_for(id), ec);
-  (void)ec;
+  const DWORD err = remove_file(impl_->file_for(id));
+  if (err != ERROR_SUCCESS) {
+    return Result<void>::failure(Error(ErrorCode::PersistenceIoError, "remove failed: " + std::to_string(err)));
+  }
+  (void)remove_file(impl_->temp_for(id));
   return Result<void>::success();
+}
+
+void PersistenceStore::remove_orphans() {
+  std::lock_guard<std::mutex> lock(impl_->mutex);   // no put() is between its two steps
+  std::vector<fs::path> orphans;
+  std::error_code ec;
+  for (fs::directory_iterator it(impl_->dir, ec), end; !ec && it != end; it.increment(ec)) {
+    if (it->path().extension() == L".tmp") orphans.push_back(it->path());
+  }
+  for (const auto& p : orphans) (void)remove_file(p);
 }
 
 std::vector<GraphArtifactId> PersistenceStore::list() {
   std::lock_guard<std::mutex> lock(impl_->mutex);
   std::vector<GraphArtifactId> ids;
-  for (const auto& entry : fs::directory_iterator(impl_->dir)) {
-    const std::string name = entry.path().filename().string();
+  std::error_code ec;
+  for (fs::directory_iterator it(impl_->dir, ec), end; !ec && it != end; it.increment(ec)) {
+    const std::u8string raw = it->path().filename().u8string();   // string() throws on foreign names
+    const std::string name(raw.begin(), raw.end());
     if (name.rfind("gc-", 0) != 0) continue;
     if (name.size() != 3 + 32 + 4) continue;  // "gc-" + 32 hex + ".gcf"
     if (name.substr(3 + 32) != ".gcf") continue;

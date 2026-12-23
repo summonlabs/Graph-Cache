@@ -84,6 +84,8 @@ target_include_directories(graphcache PUBLIC
   $<INSTALL_INTERFACE:include>
 )
 target_compile_definitions(graphcache PUBLIC GC_STATIC)
+# The public headers need C++20: a consumer gets it from the installed target.
+target_compile_features(graphcache PUBLIC cxx_std_20)
 if(WIN32)
   target_link_libraries(graphcache PUBLIC ws2_32)
 endif()

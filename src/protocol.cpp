@@ -47,12 +47,12 @@ bool rd_u64_le(std::span<const std::uint8_t> data, std::size_t off, std::uint64_
 }
 
 void winsock_init() {
-  static bool done = false;
-  if (!done) {
+  // The initialization of a local static runs once, also for two first callers.
+  static const int started = [] {
     WSADATA wsa{};
-    WSAStartup(MAKEWORD(2, 2), &wsa);
-    done = true;
-  }
+    return WSAStartup(MAKEWORD(2, 2), &wsa);
+  }();
+  (void)started;
 }
 
 bool valid_type(std::uint8_t t) { return t >= 1 && t <= 13; }
@@ -203,11 +203,13 @@ Result<TcpSocket> tcp_listen(std::uint16_t port) {
   winsock_init();
   SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   if (s == INVALID_SOCKET) return Result<TcpSocket>::failure(Error(ErrorCode::ProtocolIoError, "socket failed"));
-  BOOL reuse = TRUE;
-  setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+  // The protocol has no authentication, so only this machine can connect.
+  // SO_REUSEADDR would let another program take over the port.
+  BOOL exclusive = TRUE;
+  setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = INADDR_ANY;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   addr.sin_port = htons(port);
   if (bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
     closesocket(s);

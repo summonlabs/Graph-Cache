@@ -9,6 +9,7 @@
 #include "graphcache/protocol.hpp"
 #include "graphcache/serialization.hpp"
 
+#include <winsock2.h>
 #include <windows.h>
 #include <process.h>
 #include <chrono>
@@ -379,6 +380,132 @@ GC_TEST(replay_results_reach_their_requester) {
   REQUIRE(recv_msg(c1, got1));
   CHECK(got1.request_id == 7);
   CHECK(got1.payload == rep1.payload);
+}
+
+// The listener is reachable from this machine only and keeps its port.
+GC_TEST(listener_is_local_and_exclusive) {
+  auto first = gc::tcp_listen(0);
+  REQUIRE(first.ok());
+  sockaddr_in addr{};
+  int len = sizeof(addr);
+  REQUIRE(getsockname(static_cast<SOCKET>(first->handle), reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+  CHECK(addr.sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+  CHECK(!gc::tcp_listen(ntohs(addr.sin_port)).ok());
+  (void)gc::tcp_close(first.value());
+}
+
+// A graph ends with the worker process that captured it: after a restart of
+// the worker the lookup captures again instead of returning the lost graph.
+GC_TEST(restarted_worker_graphs_captured_again) {
+  Cluster cl;
+  start_coordinator(cl);
+  REQUIRE(cl.coord != nullptr);
+  std::int64_t a = fake_worker(cl, 1, 101);
+  const std::int64_t c = connect_to(cl);
+  REQUIRE(a >= 0 && c >= 0);
+  REQUIRE(send_msg(c, lookup_msg(100, "A", 1, 1)));
+  gc::ProtocolMessage inst, res;
+  REQUIRE(recv_msg(a, inst));
+  REQUIRE(send_msg(a, capture_result(inst, 1, 101, kArtA)));
+  REQUIRE(recv_msg(c, res));
+  REQUIRE(res.status == gc::ProtocolStatus::Ok);
+  (void)gc::tcp_close(gc::TcpSocket{a});
+  // Without a worker the graph cannot be served either.
+  gc::ProtocolMessage none;
+  do {
+    REQUIRE(send_msg(c, lookup_msg(101, "A", 1, 1)));
+    REQUIRE(recv_msg(c, none));
+  } while (none.status == gc::ProtocolStatus::Ok);
+  CHECK(none.status == gc::ProtocolStatus::WorkerUnavailable);
+  a = fake_worker(cl, 1, 102);
+  REQUIRE(a >= 0);
+  REQUIRE(send_msg(c, replay_msg(102, kArtA, 1.0f)));
+  gc::ProtocolMessage rep;
+  REQUIRE(recv_msg(c, rep));
+  CHECK(rep.status == gc::ProtocolStatus::StaleWorkerBoot);
+  REQUIRE(send_msg(c, lookup_msg(103, "A", 1, 1)));
+  gc::ProtocolMessage inst2, res2;
+  REQUIRE(recv_msg(a, inst2));
+  REQUIRE(inst2.type == gc::ProtocolMessageType::CaptureInstruct);
+  REQUIRE(send_msg(a, capture_result(inst2, 1, 102, kArtB)));
+  REQUIRE(recv_msg(c, res2));
+  CHECK(res2.request_id == 103);
+  CHECK(artifact_of(res2) == kArtB);
+}
+
+// The capture mode is part of the identity of a graph, and a worker gives the
+// same graph of two workloads two artifacts.
+GC_TEST(lookups_keep_graphs_apart) {
+  Cluster cl;
+  start_coordinator(cl);
+  REQUIRE(cl.coord != nullptr);
+  HANDLE w = spawn(dir_of_exe() + "\\..\\tools\\gc-worker.exe", std::to_string(cl.port) + " 1");
+  REQUIRE(w != nullptr);
+  cl.workers.push_back(w);
+  const std::int64_t c = connect_to(cl);
+  REQUIRE(c >= 0);
+  auto artifact = [&](std::uint64_t id, const std::string& workload, gc::CaptureMode mode) {
+    auto d = cpu_desc();
+    d.sync.capture_mode = mode;
+    auto m = lookup_msg(id, workload, 1, 1);
+    std::vector<std::uint8_t> dbytes;
+    (void)gc::serialize_descriptor(d, dbytes);
+    gc::CanonicalWriter p;
+    p.put_bytes(1, dbytes);
+    p.put_str(2, workload);
+    p.put_u32(3, 1);
+    p.put_str(4, "");
+    p.put_str(5, "");
+    m.payload = p.take();
+    for (;;) {
+      gc::ProtocolMessage r;
+      if (!send_msg(c, m) || !recv_msg(c, r)) return std::string();
+      if (r.status == gc::ProtocolStatus::Ok) return artifact_of(r);
+      if (r.status != gc::ProtocolStatus::WorkerUnavailable || exited(w)) return std::string();
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));   // the worker is still starting
+    }
+  };
+  const auto a = artifact(1, "A", gc::CaptureMode::BackendManaged);
+  const auto b = artifact(2, "B", gc::CaptureMode::BackendManaged);
+  const auto a2 = artifact(3, "A", gc::CaptureMode::StreamCapture);
+  REQUIRE(!a.empty() && !b.empty() && !a2.empty());
+  CHECK(a != b);
+  CHECK(a != a2);
+  CHECK(artifact(4, "A", gc::CaptureMode::BackendManaged) == a);
+}
+
+// More than 64 connections are all served.
+GC_TEST(many_connections_served) {
+  Cluster cl;
+  start_coordinator(cl);
+  REQUIRE(cl.coord != nullptr);
+  std::vector<std::int64_t> conns;
+  for (std::uint64_t i = 0; i < 100; ++i) {
+    conns.push_back(connect_to(cl));
+    REQUIRE(conns.back() >= 0);
+    REQUIRE(hello_roundtrip(conns.back(), i + 1));
+  }
+  for (auto s : conns) (void)gc::tcp_close(gc::TcpSocket{s});
+}
+
+// A client that sends requests and never reads the answers loses its
+// connection; the other clients are served.
+GC_TEST(silent_reader_does_not_stop_coordinator) {
+  Cluster cl;
+  start_coordinator(cl);
+  REQUIRE(cl.coord != nullptr);
+  const std::int64_t greedy = connect_to(cl);
+  const std::int64_t c = connect_to(cl);
+  REQUIRE(greedy >= 0 && c >= 0);
+  gc::ProtocolMessage h;
+  h.type = gc::ProtocolMessageType::Hello;
+  std::thread flood([&] {
+    while (send_msg(greedy, h)) {
+    }
+  });
+  flood.join();   // ends when the coordinator closes the connection
+  CHECK(hello_roundtrip(c, 5));
+  (void)gc::tcp_close(gc::TcpSocket{greedy});
 }
 
 int main(int argc, char** argv) {

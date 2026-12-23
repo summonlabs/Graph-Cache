@@ -1,4 +1,5 @@
 #define _CRT_SECURE_NO_WARNINGS
+#define FD_SETSIZE 1024   // before winsock2.h: its default serves only 64 sockets
 // Graph Cache coordinator process. Owns generation authority (epoch, cache
 // generation, graph generation) and routes capture/replay to workers over real
 // framed TCP, rejecting stale authority.
@@ -36,12 +37,14 @@ struct Entry {
   gc::GraphArtifactId artifact;
   gc::GraphGeneration generation;
   std::uint64_t worker_id{0};
+  std::uint64_t worker_boot{0};   // the graph lives in this worker process only
   std::uint64_t cache_gen_at_publish{0};
 };
 
 struct PendingCapture {
   std::int64_t client_sock{-1};
   std::uint64_t worker_id{0};
+  std::int64_t worker_sock{-1};   // the connection the attempt was sent to
   std::uint64_t request_id{0};
   std::string key;
 };
@@ -52,6 +55,7 @@ struct PendingReplay {
   std::int64_t client_sock{-1};
   std::uint64_t client_request_id{0};
   std::uint64_t worker_id{0};
+  std::int64_t worker_sock{-1};
 };
 
 struct State {
@@ -69,7 +73,11 @@ struct State {
   std::map<std::uint64_t, PendingReplay> pending_replays;  // coordinator replay id -> requester
 };
 
-void send_quiet(std::int64_t s, const gc::ProtocolMessage& m) { auto r = gc::send_frame(s, m); (void)r; }
+// A peer that does not read makes the send time out with half a frame written.
+// Its connection is unusable then: shut it down, and the main loop closes it.
+void send_quiet(std::int64_t s, const gc::ProtocolMessage& m) {
+  if (s >= 0 && !gc::send_frame(s, m).ok()) shutdown(static_cast<SOCKET>(s), SD_BOTH);
+}
 void close_quiet(const gc::TcpSocket& sock) { auto r = gc::tcp_close(sock); (void)r; }
 
 void fill_conn(std::map<std::int64_t, Conn>& conns, std::int64_t s) {
@@ -130,6 +138,12 @@ int main(int argc, char** argv) {
     }
   };
 
+  // A graph ends with the worker process that captured it.
+  auto lives = [&](const Entry& e) {
+    auto it = st.worker_boot.find(e.worker_id);
+    return st.worker_sock.count(e.worker_id) != 0 && it != st.worker_boot.end() && it->second == e.worker_boot;
+  };
+
   bool running = true;
   while (running) {
     fd_set fds;
@@ -149,7 +163,12 @@ int main(int argc, char** argv) {
     // Accept new connections.
     if (FD_ISSET(static_cast<SOCKET>(listener->handle), &fds)) {
       auto acc = gc::tcp_accept(listener.value());
-      if (acc.ok()) {
+      if (acc.ok() && conns.size() >= FD_SETSIZE) {
+        close_quiet(acc.value());   // select() could not watch it: refuse it instead of leaving it waiting
+      } else if (acc.ok()) {
+        const DWORD send_timeout_ms = 5000;
+        setsockopt(static_cast<SOCKET>(acc->handle), SOL_SOCKET, SO_SNDTIMEO,
+                   reinterpret_cast<const char*>(&send_timeout_ms), sizeof(send_timeout_ms));
         fill_conn(conns, acc->handle);
         std::fprintf(stderr, "coordinator: accepted connection\n");
       }
@@ -268,6 +287,8 @@ int main(int argc, char** argv) {
           facts.backend = desc.backend;
           facts.runtime = desc.runtime;
           facts.device = desc.device;
+          facts.capture_mode = desc.sync.capture_mode;
+          facts.stream_semantics = desc.sync.stream_semantics;
           facts.topology_canonical = gc::canonical_topology(desc.nodes, desc.edges);
           for (const auto& n : desc.nodes) {
             if (n.datatype != gc::Datatype::None) {
@@ -283,7 +304,7 @@ int main(int argc, char** argv) {
           std::string keyhex = key.ok() ? key.value().digest_hex() : std::string();
 
           auto git = st.graphs.find(keyhex);
-          if (git != st.graphs.end() && !st.invalidated.count(keyhex)) {
+          if (git != st.graphs.end() && !st.invalidated.count(keyhex) && lives(git->second)) {
             // Exact hit under current authority.
             gc::ProtocolMessage resp;
             resp.type = gc::ProtocolMessageType::LookupResult;
@@ -324,7 +345,7 @@ int main(int argc, char** argv) {
           inst.payload = w.take();
           std::fprintf(stderr, "coordinator: dispatching capture attempt %llu to worker %llu\n", cap_attempt, wid);
           send_quiet(st.worker_sock[wid], inst);
-          st.pending[cap_attempt] = PendingCapture{s, wid, m.request_id, keyhex};
+          st.pending[cap_attempt] = PendingCapture{s, wid, st.worker_sock[wid], m.request_id, keyhex};
           continue;
         }
 
@@ -368,9 +389,9 @@ int main(int argc, char** argv) {
           // worker's reported key. We retrieve the key stored in pending metadata.
           // (The key is not stored; we rely on the client's key being derivable at
           // replay. To keep authority simple, store the graph under the artifact.)
-          st.graphs[std::string("artifact:") + artifact_hex] = Entry{aid, gen, pc.worker_id, st.cache_gen.value};
+          st.graphs[std::string("artifact:") + artifact_hex] = Entry{aid, gen, pc.worker_id, c.worker_boot, st.cache_gen.value};
           if (!pc.key.empty()) {
-            st.graphs[pc.key] = Entry{aid, gen, pc.worker_id, st.cache_gen.value};
+            st.graphs[pc.key] = Entry{aid, gen, pc.worker_id, c.worker_boot, st.cache_gen.value};
             st.invalidated.erase(pc.key);
           }
           st.invalidated.erase(std::string("artifact:") + artifact_hex);
@@ -411,6 +432,10 @@ int main(int argc, char** argv) {
             send_status(s, gc::ProtocolMessageType::ReplayResult, m.request_id, gc::ProtocolStatus::WorkerUnavailable, st.epoch);
             continue;
           }
+          if (!lives(git->second)) {
+            send_status(s, gc::ProtocolMessageType::ReplayResult, m.request_id, gc::ProtocolStatus::StaleWorkerBoot, st.epoch);
+            continue;
+          }
           gc::ProtocolMessage ri;
           ri.type = gc::ProtocolMessageType::ReplayInstruct;
           ri.request_id = m.request_id;
@@ -423,7 +448,7 @@ int main(int argc, char** argv) {
           // Forward the artifact + input.
           ri.payload = m.payload;
           ri.request_id = ++st.replay_counter;
-          st.pending_replays[ri.request_id] = PendingReplay{s, m.request_id, wid};
+          st.pending_replays[ri.request_id] = PendingReplay{s, m.request_id, wid, st.worker_sock[wid]};
           send_quiet(st.worker_sock[wid], ri);
           continue;
         }
@@ -487,7 +512,7 @@ int main(int argc, char** argv) {
         // no requester waits forever.
         for (auto pit = st.pending.begin(); pit != st.pending.end();) {
           if (pit->second.client_sock == s) { pit->second.client_sock = -1; ++pit; continue; }
-          if (current_worker && pit->second.worker_id == gone.worker_id) {
+          if (pit->second.worker_sock == s) {
             send_status(pit->second.client_sock, gc::ProtocolMessageType::LookupResult, pit->second.request_id,
                         gc::ProtocolStatus::WorkerUnavailable, st.epoch, st.cache_gen);
             pit = st.pending.erase(pit);
@@ -497,7 +522,7 @@ int main(int argc, char** argv) {
         }
         for (auto rit = st.pending_replays.begin(); rit != st.pending_replays.end();) {
           if (rit->second.client_sock == s) { rit->second.client_sock = -1; ++rit; continue; }
-          if (current_worker && rit->second.worker_id == gone.worker_id) {
+          if (rit->second.worker_sock == s) {
             send_status(rit->second.client_sock, gc::ProtocolMessageType::ReplayResult, rit->second.client_request_id,
                         gc::ProtocolStatus::WorkerUnavailable, st.epoch, st.cache_gen);
             rit = st.pending_replays.erase(rit);

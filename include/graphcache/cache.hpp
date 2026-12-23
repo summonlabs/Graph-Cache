@@ -188,6 +188,7 @@ struct InvalidationRequest {
 struct InvalidationResult {
   std::size_t invalidated{0};
   std::size_t still_leasing{0};
+  std::size_t not_persisted{0};   // still valid on disk: neither marked nor removed there
   GraphGeneration new_graph_generation{GraphGeneration::Invalid};
   CacheGeneration new_cache_generation{CacheGeneration::Invalid};
 };
@@ -289,6 +290,7 @@ class PersistenceStore {
   [[nodiscard]] Result<std::vector<std::uint8_t>> get(const GraphArtifactId& id);
   [[nodiscard]] Result<void> remove(const GraphArtifactId& id);
   [[nodiscard]] std::vector<GraphArtifactId> list();
+  void remove_orphans();   // temporary files an interrupted put() left behind
   [[nodiscard]] std::string directory() const;
   [[nodiscard]] std::uint32_t format_version() const;
 

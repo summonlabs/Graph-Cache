@@ -508,21 +508,25 @@ GraphCompatibilityDecision decide_compatibility(const CompatibilityFacts& req,
          "topology", "graph topology identity differs");
   }
   if (policy.require_exact_dependencies) {
-    std::unordered_set<std::string> req_correct;
-    for (const auto& dep : req.dependencies) {
-      if (dep.contributes_to_correctness) {
-        req_correct.insert(dep.name + "|" + std::to_string(dep.generation.value) + "|" + dep.content_digest);
-      }
-    }
-    for (const auto& dep : cand.dependencies) {
-      if (dep.contributes_to_correctness) {
-        auto key = dep.name + "|" + std::to_string(dep.generation.value) + "|" + dep.content_digest;
-        if (req_correct.find(key) == req_correct.end()) {
-          fail(GraphCompatibilityClass::IncompatibleDependency, CompatibilityReasonCode::DependencyMismatch,
-               "dependency:" + dep.name, "correctness-contributing dependency differs");
-          break;
-        }
-      }
+    auto same = [](const auto& a, const auto& b) {
+      return a.name == b.name && a.id_hi == b.id_hi && a.id_lo == b.id_lo && a.generation == b.generation &&
+             a.abi == b.abi && a.content_digest == b.content_digest;
+    };
+    // The first contributing dependency of `from` that `in` does not have. Both
+    // directions count: the graph was not captured with one it does not name.
+    auto missing = [&](const auto& from, const auto& in) {
+      return std::find_if(from.begin(), from.end(), [&](const auto& dep) {
+        return dep.contributes_to_correctness && std::none_of(in.begin(), in.end(), [&](const auto& other) {
+                 return other.contributes_to_correctness && same(dep, other);
+               });
+      });
+    };
+    auto it = missing(cand.dependencies, req.dependencies);
+    const bool captured_only = it != cand.dependencies.end();
+    if (!captured_only) it = missing(req.dependencies, cand.dependencies);
+    if (captured_only || it != req.dependencies.end()) {
+      fail(GraphCompatibilityClass::IncompatibleDependency, CompatibilityReasonCode::DependencyMismatch,
+           "dependency:" + it->name, "correctness-contributing dependency differs");
     }
   }
   if (req.datatypes != cand.datatypes) {

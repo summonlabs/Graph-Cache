@@ -80,8 +80,9 @@ void encode_node(CanonicalWriter& w, const GraphNodeDescriptor& n) {
     w.put_u32(GN_DTYPE, static_cast<std::uint32_t>(n.datatype));
     w.put_u32(GN_LAYOUT, static_cast<std::uint32_t>(n.layout));
   }
-  if (n.scalar.specialized) {
-    w.put_bool(GN_SCALAR_SPEC, true);
+  // The backends compute with the values of an unspecialized scalar too.
+  if (n.scalar.specialized || n.scalar.int_value != 0 || n.scalar.float_value != 0.0) {
+    w.put_bool(GN_SCALAR_SPEC, n.scalar.specialized);
     w.put_i64(GN_SCALAR_INT, n.scalar.int_value);
     w.put_f64(GN_SCALAR_FLOAT, n.scalar.float_value);
   }
@@ -96,7 +97,7 @@ void encode_node(CanonicalWriter& w, const GraphNodeDescriptor& n) {
   w.put_str(GN_BIND_SCHEMA, n.binding.memory_binding_schema);
   w.put_bool(GN_BIND_ELIGIBLE, n.binding.rebinding_eligible);
   w.put_u64(GN_REQ_ALIGN, n.required_alignment);
-  if (n.child_graph_lo != 0) { w.put_u64(GN_CHILD_HI, n.child_graph_hi); w.put_u64(GN_CHILD_LO, n.child_graph_lo); }
+  if (n.child_graph_hi != 0 || n.child_graph_lo != 0) { w.put_u64(GN_CHILD_HI, n.child_graph_hi); w.put_u64(GN_CHILD_LO, n.child_graph_lo); }
   if (!n.reactive_input_indices.empty()) {
     std::vector<std::uint64_t> idx; for (auto i : n.reactive_input_indices) idx.push_back(i);
     w.put_u64_list(GN_IN_INDICES, idx);
@@ -245,6 +246,13 @@ bool decode_dep(std::span<const std::uint8_t> bytes, KernelIdentityRef& d) {
 } // namespace
 
 Result<void> serialize_descriptor(const GraphDescriptor& g, std::vector<std::uint8_t>& out) {
+  // The limits of deserialize_descriptor(): never write what cannot be read back.
+  bool fits = g.nodes.size() <= 8192 && g.edges.size() <= 16384 && g.dependencies.size() <= 8192;
+  for (const auto& n : g.nodes) {
+    fits = fits && n.shape.dims.size() <= 4096 && n.reactive_input_indices.size() <= 4096 &&
+           n.reactive_output_indices.size() <= 4096;
+  }
+  if (!fits) return Result<void>::failure(Error(ErrorCode::InvalidArgument, "graph is larger than the stored format allows"));
   CanonicalWriter w;
   w.put_u64(GK_ARTIFACT_HI, g.artifact_id.hi);
   w.put_u64(GK_ARTIFACT_LO, g.artifact_id.lo);

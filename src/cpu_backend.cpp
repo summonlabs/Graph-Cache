@@ -5,6 +5,7 @@
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -43,15 +44,14 @@ struct CpuGraph {
   std::uint64_t edge_count{0};
 };
 
-CpuKernel classify_kernel(const GraphNodeDescriptor& n) {
-  const std::string& name = n.kernel.name;
+std::optional<CpuKernel> classify_kernel(const std::string& name) {
   if (name == "identity") return CpuKernel::Identity;
   if (name == "scale") return CpuKernel::Scale;
   if (name == "addscalar") return CpuKernel::AddScalar;
   if (name == "linear") return CpuKernel::Linear;
   if (name == "square") return CpuKernel::Square;
   if (name == "relu") return CpuKernel::Relu;
-  return CpuKernel::Identity;
+  return std::nullopt;
 }
 
 std::uint64_t element_count(const CpuNode& n) {
@@ -91,7 +91,14 @@ Result<std::shared_ptr<void>> CpuBackend::capture(const GraphDescriptor& desc,
     cn.id = n.node_id;
     cn.category = n.category;
     cn.kernel_name = n.kernel.name;
-    cn.kernel = classify_kernel(n);
+    if (n.category == NodeCategory::Kernel) {
+      const auto kernel = classify_kernel(n.kernel.name);
+      if (!kernel) {
+        return Result<std::shared_ptr<void>>::failure(
+            Error(ErrorCode::InvalidArgument, "the CPU backend has no kernel '" + n.kernel.name + "'"));
+      }
+      cn.kernel = *kernel;
+    }
     if (!n.reactive_input_indices.empty()) cn.src_index = n.reactive_input_indices.front();
     if (!n.reactive_output_indices.empty()) cn.dst_index = n.reactive_output_indices.front();
     cn.bytes = n.memory_bytes;
